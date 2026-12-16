@@ -1,0 +1,4 @@
+node_modules/
+discord_ui_snapshots/
+*.log
+.DS_Store

@@ -1,0 +1,15 @@
+{
+  "name": "discord-dm-backup",
+  "private": true,
+  "license": "https://polyformproject.org/licenses/strict/1.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "linkedom": "^0.18.12",
+    "sql.js": "^1.12.0"
+  }
+}
