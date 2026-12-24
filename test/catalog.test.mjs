@@ -13,6 +13,9 @@ import {
   olderSnowflake,
   newerSnowflake,
   listMedia,
+  parseListedBytes,
+  formatBytes,
+  estimateBackupSize,
   readRun,
   refreshCounts,
   requeueFailed,
@@ -44,6 +47,7 @@ test("snowflake order stays exact past Number.MAX_SAFE_INTEGER", () => {
 test("resume action follows the stored phase", () => {
   assert.equal(resumeAction(null), "map");
   assert.equal(resumeAction({ phase: "mapping" }), "map");
+  assert.equal(resumeAction({ phase: "ready" }), "ready");
   assert.equal(resumeAction({ phase: "downloading" }), "download");
   assert.equal(resumeAction({ phase: "done" }), "catchup");
   assert.equal(resumeAction({ phase: "catchup" }), "catchup");
@@ -84,6 +88,16 @@ test("the page button opens the folder when every file is saved", () => {
     "Resume"
   );
   assert.equal(startButtonState({ hasFolder: false }).label, "Choose folder and start");
+  assert.deepEqual(
+    startButtonState({
+      hasFolder: true,
+      phase: "ready",
+      remaining: 4,
+      mediaDone: 0,
+      mediaTotal: 4,
+    }),
+    { label: "Download", idleEnabled: true, action: "download" }
+  );
 });
 
 test("messages and media insert once and counts come from the catalog", async () => {
@@ -177,6 +191,11 @@ test("an older catalog gains a separate download time", async () => {
   assert.equal(message.downloaded_at, "2026-12-15T19:16:48.000Z");
   const media = db.exec("SELECT downloaded_at FROM media WHERE attachment_id = '9'");
   assert.equal(media[0].values[0][0], "2026-12-15T19:16:48.000Z");
+  const listedBytesColumn = db.exec("PRAGMA table_info(media)");
+  assert.equal(
+    listedBytesColumn[0].values.some((column) => column[1] === "listed_bytes"),
+    true
+  );
   insertMessage(db, {
     messageId: "3",
     channelId: "2",
@@ -282,5 +301,92 @@ test("failed files stay remaining and a later run queues them again", async () =
   assert.equal(pending[0].message_id, "10");
   assert.equal(refreshCounts(db, run).remaining, 1);
   assert.equal(requeueFailed(db), 0);
+  db.close();
+});
+
+test("listed sizes become bytes and the catalog can sum them", async () => {
+  assert.equal(parseListedBytes("2.45 MB"), Math.round(2.45 * 1024 * 1024));
+  assert.equal(parseListedBytes("1.23 MB"), Math.round(1.23 * 1024 * 1024));
+  assert.equal(parseListedBytes("456 KB"), 456 * 1024);
+  assert.equal(parseListedBytes("12 B"), 12);
+  assert.equal(parseListedBytes(null), null);
+  assert.equal(formatBytes(500), "500 B");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(1024 * 1024), "1 MB");
+
+  const db = await openDb();
+  const channelId = "5";
+  insertMessage(db, {
+    messageId: "10",
+    channelId,
+    kind: "media",
+    text: null,
+    author: "ada",
+    timestamp: "2024-01-02T03:04:05.000Z",
+    links: [],
+    media: [
+      {
+        attachmentId: "42",
+        sourceUrl: "https://cdn.discordapp.com/attachments/5/42/notes.pdf",
+        filename: "notes.pdf",
+        listedSize: "2.45 MB",
+      },
+      {
+        attachmentId: "43",
+        sourceUrl: "https://cdn.discordapp.com/attachments/5/43/photo.png",
+        filename: "photo.png",
+        listedSize: null,
+      },
+    ],
+  });
+  const stored = db.exec(
+    "SELECT attachment_id, listed_bytes FROM media ORDER BY attachment_id"
+  );
+  assert.deepEqual(stored[0].values, [
+    ["42", Math.round(2.45 * 1024 * 1024)],
+    ["43", null],
+  ]);
+  const estimate = estimateBackupSize(db, channelId);
+  assert.equal(estimate.mediaBytes, Math.round(2.45 * 1024 * 1024));
+  assert.equal(estimate.unknownMedia, 1);
+  updateMedia(db, "10", "42", { status: "saved", byte_size: 2500000 });
+  const afterSave = estimateBackupSize(db, channelId);
+  assert.equal(afterSave.mediaBytes, 2500000);
+  assert.equal(afterSave.unknownMedia, 1);
+  db.close();
+});
+
+test("an older catalog fills listed bytes from the stored size text", async () => {
+  const SQL = await initSqlJs({ wasmBinary: readFileSync(wasmPath) });
+  const db = new SQL.Database();
+  db.run(`CREATE TABLE messages (
+    message_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT,
+    author TEXT,
+    message_timestamp TEXT,
+    links_json TEXT NOT NULL DEFAULT '[]'
+  )`);
+  db.run(`CREATE TABLE media (
+    attachment_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    filename TEXT,
+    listed_size TEXT,
+    byte_size INTEGER,
+    local_path TEXT,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, attachment_id)
+  )`);
+  db.run(
+    `INSERT INTO media
+      (attachment_id, message_id, source_url, filename, listed_size, status)
+     VALUES ('42', '10', 'https://cdn.discordapp.com/a.pdf', 'a.pdf', '456 KB', 'pending')`
+  );
+  applySchema(db);
+  const row = db.exec("SELECT listed_bytes FROM media WHERE attachment_id = '42'");
+  assert.equal(row[0].values[0][0], 456 * 1024);
   db.close();
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord Message and Media Exporting Tool
 // @namespace    di-mmet
-// @version      0.1.6
+// @version      0.1.7
 // @description  Map an open Discord DM into SQLite, download its media, and write a local viewer.
 // @updateURL    https://raw.githubusercontent.com/AntonTkach/di-mmet/master/dist/discord-dm-backup.user.js
 // @downloadURL  https://raw.githubusercontent.com/AntonTkach/di-mmet/master/dist/discord-dm-backup.user.js
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS media (
   source_url TEXT NOT NULL,
   filename TEXT,
   listed_size TEXT,
+  listed_bytes INTEGER,
   byte_size INTEGER,
   local_path TEXT,
   status TEXT NOT NULL,
@@ -65,8 +66,39 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
     "source_url",
     "filename",
     "listed_size",
+    "listed_bytes",
     "downloaded_at"
   ]);
+  var LISTED_UNITS = {
+    b: 1,
+    kb: 1024,
+    mb: 1024 ** 2,
+    gb: 1024 ** 3,
+    tb: 1024 ** 4
+  };
+  function parseListedBytes(listedSize) {
+    const text = String(listedSize || "").trim();
+    if (!text) return null;
+    const match = text.match(/^(\d+(?:\.\d+)?)\s*(\S+)$/);
+    if (!match) return null;
+    const amount = Number(match[1]);
+    const factor = LISTED_UNITS[match[2].toLowerCase()];
+    if (!Number.isFinite(amount) || amount < 0 || !factor) return null;
+    return Math.round(amount * factor);
+  }
+  function formatBytes(bytes) {
+    const value = Math.max(0, Number(bytes) || 0);
+    if (value < 1024) return `${Math.round(value)} B`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let size = value / 1024;
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+      size /= 1024;
+      unit += 1;
+    }
+    const text = size >= 10 ? String(Math.round(size)) : size.toFixed(1).replace(/\.0$/, "");
+    return `${text} ${units[unit]}`;
+  }
   function compareSnowflakes(a, b) {
     const left = BigInt(a);
     const right = BigInt(b);
@@ -86,6 +118,7 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
   }
   function resumeAction(run) {
     if (!run || run.phase === "mapping" || !run.phase) return "map";
+    if (run.phase === "ready") return "ready";
     if (run.phase === "downloading") return "download";
     if (run.phase === "catchup" || run.phase === "done") return "catchup";
     return "map";
@@ -101,6 +134,9 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
     }
     if (isCatalogComplete(view)) {
       return { label: "Open containing folder", idleEnabled: true, action: "open" };
+    }
+    if (view.phase === "ready") {
+      return { label: "Download", idleEnabled: true, action: "download" };
     }
     return { label: "Resume", idleEnabled: true, action: "resume" };
   }
@@ -132,6 +168,7 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
     const key = primaryKeyColumns(db, "media");
     if (key.length === 2 && key[0] === "message_id" && key[1] === "attachment_id") return;
     const downloaded = columnSet(db, "media").has("downloaded_at") ? "downloaded_at" : "NULL";
+    const listedBytes = columnSet(db, "media").has("listed_bytes") ? "listed_bytes" : "NULL";
     db.run("BEGIN");
     try {
       db.run(`CREATE TABLE media_key (
@@ -140,6 +177,7 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
       source_url TEXT NOT NULL,
       filename TEXT,
       listed_size TEXT,
+      listed_bytes INTEGER,
       byte_size INTEGER,
       local_path TEXT,
       status TEXT NOT NULL,
@@ -149,10 +187,10 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
     )`);
       db.run(
         `INSERT INTO media_key (
-        attachment_id, message_id, source_url, filename, listed_size,
+        attachment_id, message_id, source_url, filename, listed_size, listed_bytes,
         byte_size, local_path, status, attempts, downloaded_at
       )
-      SELECT attachment_id, message_id, source_url, filename, listed_size,
+      SELECT attachment_id, message_id, source_url, filename, listed_size, ${listedBytes},
         byte_size, local_path, status, attempts, ${downloaded}
       FROM media`
       );
@@ -180,7 +218,29 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
     if (!columnSet(db, "media").has("downloaded_at")) {
       db.run("ALTER TABLE media ADD COLUMN downloaded_at TEXT");
     }
+    if (!columnSet(db, "media").has("listed_bytes")) {
+      db.run("ALTER TABLE media ADD COLUMN listed_bytes INTEGER");
+    }
     migrateMediaPrimaryKey(db);
+    backfillListedBytes(db);
+  }
+  function backfillListedBytes(db) {
+    const stmt = db.prepare(
+      `SELECT message_id, attachment_id, listed_size
+     FROM media
+     WHERE listed_bytes IS NULL AND listed_size IS NOT NULL AND listed_size != ''`
+    );
+    const rows = [];
+    while (stmt.step()) rows.push(stmt.getAsObject());
+    stmt.free();
+    for (const row of rows) {
+      const bytes = parseListedBytes(row.listed_size);
+      if (bytes == null) continue;
+      db.run(
+        "UPDATE media SET listed_bytes = ? WHERE message_id = ? AND attachment_id = ?",
+        [bytes, row.message_id, row.attachment_id]
+      );
+    }
   }
   function stampMissingDownloads(db, isoTime) {
     if (!isoTime) return;
@@ -227,18 +287,29 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
       );
     }
     for (const item of message.media || []) {
+      const listedBytes = parseListedBytes(item.listedSize);
       db.run(
         `INSERT OR IGNORE INTO media
-        (attachment_id, message_id, source_url, filename, listed_size, byte_size, local_path, status, attempts)
-       VALUES (?, ?, ?, ?, ?, NULL, NULL, 'pending', 0)`,
+        (attachment_id, message_id, source_url, filename, listed_size, listed_bytes, byte_size, local_path, status, attempts)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'pending', 0)`,
         [
           item.attachmentId,
           message.messageId,
           item.sourceUrl,
           item.filename,
-          item.listedSize || null
+          item.listedSize || null,
+          listedBytes
         ]
       );
+      if (db.getRowsModified() === 0 && (item.listedSize || listedBytes != null)) {
+        db.run(
+          `UPDATE media
+         SET listed_size = COALESCE(NULLIF(listed_size, ''), ?),
+             listed_bytes = COALESCE(listed_bytes, ?)
+         WHERE message_id = ? AND attachment_id = ?`,
+          [item.listedSize || null, listedBytes, message.messageId, item.attachmentId]
+        );
+      }
     }
     return inserted;
   }
@@ -302,6 +373,31 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
       [channelId]
     );
     return { remaining };
+  }
+  function estimateBackupSize(db, channelId) {
+    const mediaBytes = queryNumber(
+      db,
+      `SELECT COALESCE(SUM(
+        CASE
+          WHEN m.byte_size IS NOT NULL THEN m.byte_size
+          ELSE COALESCE(m.listed_bytes, 0)
+        END
+      ), 0) AS c
+     FROM media m
+     JOIN messages s ON s.message_id = m.message_id
+     WHERE s.channel_id = ?`,
+      [channelId]
+    );
+    const unknownMedia = queryNumber(
+      db,
+      `SELECT COUNT(*) AS c FROM media m
+     JOIN messages s ON s.message_id = m.message_id
+     WHERE s.channel_id = ?
+       AND m.byte_size IS NULL
+       AND m.listed_bytes IS NULL`,
+      [channelId]
+    );
+    return { mediaBytes, unknownMedia };
   }
   function listMedia(db, status) {
     const stmt = db.prepare(
@@ -1414,7 +1510,7 @@ setInterval(poll, 5000);
       "right:16px",
       "bottom:16px",
       "z-index:2147483646",
-      "width:320px",
+      "width:360px",
       "box-sizing:border-box",
       "padding:12px 14px",
       "border-radius:8px",
@@ -1555,6 +1651,8 @@ setInterval(poll, 5000);
     const phase = run && run.phase ? run.phase : "";
     if (phase === "mapping" || phase === "catchup") {
       label = `DM backup \u2014 mapped ${run.mapped_count} \xB7 media ${run.media_total}`;
+    } else if (phase === "ready") {
+      label = `DM backup \u2014 mapped ${run.mapped_count} \xB7 ready to download`;
     } else if (phase === "done" && remaining === 0 && run.media_done === run.media_total) {
       label = `DM backup \u2014 complete \xB7 ${run.media_done}/${run.media_total}`;
     } else if (phase === "downloading" || phase === "done") {
@@ -1633,10 +1731,12 @@ setInterval(poll, 5000);
   function onBarClick() {
     if (running) return;
     buttonView.hasFolder = Boolean(parentHandle);
-    if (startButtonState(buttonView).action === "open") {
+    const action = startButtonState(buttonView).action;
+    if (action === "open") {
       openContainingFolder();
       return;
     }
+    const options = action === "download" ? { download: true } : void 0;
     if (!parentHandle || forcePick) {
       forcePick = false;
       if (typeof pageWin().showDirectoryPicker !== "function") {
@@ -1653,7 +1753,7 @@ setInterval(poll, 5000);
         setStatus(error && error.message ? error.message : "Could not open the folder picker.");
         return;
       }
-      launch(pick);
+      launch(pick, options);
       return;
     }
     const handle = parentHandle;
@@ -1672,7 +1772,8 @@ setInterval(poll, 5000);
           throw new Error("Click again to choose the folder.");
         }
         return handle;
-      })
+      }),
+      options
     );
   }
   function launch(handlePromise, options) {
@@ -1789,8 +1890,11 @@ setInterval(poll, 5000);
       renderProgress(ctx.run, counts.remaining);
       const action = resumeAction(ctx.run);
       let outcome = "download";
-      if (action === "download") {
+      if (action === "download" || action === "ready" && options && options.download) {
         outcome = await downloadPhase(ctx);
+      } else if (action === "ready") {
+        await presentDownloadEstimate(ctx);
+        return;
       } else {
         if (action === "catchup") {
           ctx.catchupFrontier = ctx.run.newest_mapped_id;
@@ -1798,7 +1902,10 @@ setInterval(poll, 5000);
           writeRun(db, ctx.run);
         }
         outcome = await mapPhase(ctx);
-        if (outcome === "download" && !pauseRequested) outcome = await downloadPhase(ctx);
+        if (outcome === "ready" && !pauseRequested) {
+          await presentDownloadEstimate(ctx);
+          return;
+        }
       }
       if (outcome === "paused" && pauseRequested) {
         setStatus("Paused. Resume keeps the catalog on disk.");
@@ -1907,10 +2014,10 @@ setInterval(poll, 5000);
           (message) => compareSnowflakes(message.messageId, ctx.catchupFrontier) <= 0
         );
         if (overlapped) {
-          ctx.run.phase = "downloading";
+          ctx.run.phase = "ready";
           writeRun(ctx.db, ctx.run);
           await flushDatabase(ctx.convDir, ctx.db);
-          return "download";
+          return "ready";
         }
       }
       const atTop = scroller.scrollTop <= 1;
@@ -1918,10 +2025,10 @@ setInterval(poll, 5000);
       else if (atTop) idle += 1;
       else idle = 0;
       if (intro && atTop && idle >= 2) {
-        ctx.run.phase = "downloading";
+        ctx.run.phase = "ready";
         writeRun(ctx.db, ctx.run);
         await flushDatabase(ctx.convDir, ctx.db);
-        return "download";
+        return "ready";
       }
       if (!intro && atTop && idle >= 8) {
         setStatus("Stopped before the start of the DM was on screen. Resume to keep mapping.");
@@ -2023,12 +2130,34 @@ setInterval(poll, 5000);
       bump(ctx, row, "stale");
       return true;
     }
+    const listedBytes = parseListedBytes(media.listedSize);
     updateMedia(ctx.db, row.message_id, row.attachment_id, {
       source_url: media.sourceUrl,
       filename: media.filename,
+      listed_size: media.listedSize || row.listed_size || null,
+      listed_bytes: listedBytes != null ? listedBytes : parseListedBytes(row.listed_size),
       status: "pending"
     });
     return true;
+  }
+  async function presentDownloadEstimate(ctx) {
+    ctx.run.phase = "ready";
+    const counts = refreshCounts(ctx.db, ctx.run);
+    writeRun(ctx.db, ctx.run);
+    await flushDatabase(ctx.convDir, ctx.db);
+    const sizes = estimateBackupSize(ctx.db, ctx.channelId);
+    const messageBytes = ctx.db.export().byteLength;
+    const total = sizes.mediaBytes + messageBytes;
+    const note = [
+      `about ${formatBytes(total)}`,
+      `media ${formatBytes(sizes.mediaBytes)}`,
+      `messages ${formatBytes(messageBytes)}`
+    ];
+    if (sizes.unknownMedia) {
+      note.push(`${sizes.unknownMedia} files have no listed size`);
+    }
+    note.push("Click Download to save the files.");
+    renderProgress(ctx.run, counts.remaining, note.join(" \xB7 "));
   }
   async function downloadPhase(ctx) {
     ctx.run.phase = "downloading";

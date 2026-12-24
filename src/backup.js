@@ -4,10 +4,13 @@ import {
   applySchema,
   compareSnowflakes,
   emptyRun,
+  estimateBackupSize,
+  formatBytes,
   insertMessage,
   listMedia,
   newerSnowflake,
   olderSnowflake,
+  parseListedBytes,
   readRun,
   canDismissBar,
   isCatalogComplete,
@@ -332,7 +335,7 @@ function ensureBar() {
     "right:16px",
     "bottom:16px",
     "z-index:2147483646",
-    "width:320px",
+    "width:360px",
     "box-sizing:border-box",
     "padding:12px 14px",
     "border-radius:8px",
@@ -483,6 +486,8 @@ function syncMenu(run, remaining) {
   const phase = run && run.phase ? run.phase : "";
   if (phase === "mapping" || phase === "catchup") {
     label = `DM backup — mapped ${run.mapped_count} · media ${run.media_total}`;
+  } else if (phase === "ready") {
+    label = `DM backup — mapped ${run.mapped_count} · ready to download`;
   } else if (phase === "done" && remaining === 0 && run.media_done === run.media_total) {
     label = `DM backup — complete · ${run.media_done}/${run.media_total}`;
   } else if (phase === "downloading" || phase === "done") {
@@ -565,10 +570,12 @@ async function folderIsComplete(parent, folderName, channelId) {
 function onBarClick() {
   if (running) return;
   buttonView.hasFolder = Boolean(parentHandle);
-  if (startButtonState(buttonView).action === "open") {
+  const action = startButtonState(buttonView).action;
+  if (action === "open") {
     openContainingFolder();
     return;
   }
+  const options = action === "download" ? { download: true } : undefined;
   if (!parentHandle || forcePick) {
     forcePick = false;
     if (typeof pageWin().showDirectoryPicker !== "function") {
@@ -585,7 +592,7 @@ function onBarClick() {
       setStatus(error && error.message ? error.message : "Could not open the folder picker.");
       return;
     }
-    launch(pick);
+    launch(pick, options);
     return;
   }
   const handle = parentHandle;
@@ -604,7 +611,8 @@ function onBarClick() {
         throw new Error("Click again to choose the folder.");
       }
       return handle;
-    })
+    }),
+    options
   );
 }
 
@@ -732,8 +740,11 @@ async function runBackup(parent, options) {
     renderProgress(ctx.run, counts.remaining);
     const action = resumeAction(ctx.run);
     let outcome = "download";
-    if (action === "download") {
+    if (action === "download" || (action === "ready" && options && options.download)) {
       outcome = await downloadPhase(ctx);
+    } else if (action === "ready") {
+      await presentDownloadEstimate(ctx);
+      return;
     } else {
       if (action === "catchup") {
         ctx.catchupFrontier = ctx.run.newest_mapped_id;
@@ -741,7 +752,10 @@ async function runBackup(parent, options) {
         writeRun(db, ctx.run);
       }
       outcome = await mapPhase(ctx);
-      if (outcome === "download" && !pauseRequested) outcome = await downloadPhase(ctx);
+      if (outcome === "ready" && !pauseRequested) {
+        await presentDownloadEstimate(ctx);
+        return;
+      }
     }
     if (outcome === "paused" && pauseRequested) {
       setStatus("Paused. Resume keeps the catalog on disk.");
@@ -863,10 +877,10 @@ async function mapPhase(ctx) {
         (message) => compareSnowflakes(message.messageId, ctx.catchupFrontier) <= 0
       );
       if (overlapped) {
-        ctx.run.phase = "downloading";
+        ctx.run.phase = "ready";
         writeRun(ctx.db, ctx.run);
         await flushDatabase(ctx.convDir, ctx.db);
-        return "download";
+        return "ready";
       }
     }
 
@@ -876,10 +890,10 @@ async function mapPhase(ctx) {
     else idle = 0;
 
     if (intro && atTop && idle >= 2) {
-      ctx.run.phase = "downloading";
+      ctx.run.phase = "ready";
       writeRun(ctx.db, ctx.run);
       await flushDatabase(ctx.convDir, ctx.db);
-      return "download";
+      return "ready";
     }
     if (!intro && atTop && idle >= 8) {
       setStatus("Stopped before the start of the DM was on screen. Resume to keep mapping.");
@@ -991,12 +1005,35 @@ async function refreshStale(ctx, row) {
     bump(ctx, row, "stale");
     return true;
   }
+  const listedBytes = parseListedBytes(media.listedSize);
   updateMedia(ctx.db, row.message_id, row.attachment_id, {
     source_url: media.sourceUrl,
     filename: media.filename,
+    listed_size: media.listedSize || row.listed_size || null,
+    listed_bytes: listedBytes != null ? listedBytes : parseListedBytes(row.listed_size),
     status: "pending",
   });
   return true;
+}
+
+async function presentDownloadEstimate(ctx) {
+  ctx.run.phase = "ready";
+  const counts = refreshCounts(ctx.db, ctx.run);
+  writeRun(ctx.db, ctx.run);
+  await flushDatabase(ctx.convDir, ctx.db);
+  const sizes = estimateBackupSize(ctx.db, ctx.channelId);
+  const messageBytes = ctx.db.export().byteLength;
+  const total = sizes.mediaBytes + messageBytes;
+  const note = [
+    `about ${formatBytes(total)}`,
+    `media ${formatBytes(sizes.mediaBytes)}`,
+    `messages ${formatBytes(messageBytes)}`,
+  ];
+  if (sizes.unknownMedia) {
+    note.push(`${sizes.unknownMedia} files have no listed size`);
+  }
+  note.push("Click Download to save the files.");
+  renderProgress(ctx.run, counts.remaining, note.join(" · "));
 }
 
 async function downloadPhase(ctx) {

@@ -14,7 +14,7 @@ const SQL_WASM = `https://cdnjs.cloudflare.com/ajax/libs/sql.js/${SQL_VERSION}/s
 const header = `// ==UserScript==
 // @name         Discord Message and Media Exporting Tool
 // @namespace    di-mmet
-// @version      0.1.6
+// @version      0.1.7
 // @description  Map an open Discord DM into SQLite, download its media, and write a local viewer.
 // @updateURL    https://raw.githubusercontent.com/AntonTkach/di-mmet/master/dist/discord-dm-backup.user.js
 // @downloadURL  https://raw.githubusercontent.com/AntonTkach/di-mmet/master/dist/discord-dm-backup.user.js
